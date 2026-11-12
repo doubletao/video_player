@@ -32,6 +32,9 @@ add_executable(video_player
     src/core/VideoRenderer.cpp
     src/core/PlayerCore.h
     src/core/PlayerCore.cpp
+    src/core/SystemVolume.h
+    src/core/SystemVolume.cpp
+    src/core/AudioTempo.h
 )
 
 target_include_directories(video_player PRIVATE src ${FFMPEG_INCLUDE_DIRS})

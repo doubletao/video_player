@@ -20,6 +20,8 @@ public:
     void stop();
     void suspend();
     void resume();
+    // seek 轻量重置：清空 PCM 缓冲并更新起始 pts，不重建设备（避免阻塞主线程）
+    void seekReset(double newStartPts);
 
     // 将解码后的 PCM 追加到缓冲（音频线程调用）
     void writePCM(const void *data, int size);

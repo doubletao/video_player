@@ -1,5 +1,6 @@
 #include "ui/PlayerWindow.h"
 
+#include "config/AppConfig.h"
 #include "core/VideoRenderer.h"
 #include "ui/ProgressSlider.h"
 
@@ -7,7 +8,9 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QPushButton>
+#include <QTimer>
 #include <QVBoxLayout>
+#include <cmath>
 
 namespace {
 
@@ -37,6 +40,13 @@ PlayerWindow::PlayerWindow(QWidget *parent)
     setupUi();
 
     core_.setRenderer(renderer_);
+    statusClearTimer_ = new QTimer(this);
+    statusClearTimer_->setSingleShot(true);
+    statusClearTimer_->setInterval(2000);
+    connect(statusClearTimer_, &QTimer::timeout, this, [this] {
+        statusLabel_->setText(core_.isPaused() ? tr("已暂停") : tr("播放中"));
+    });
+
     connect(&core_, &media::PlayerCore::positionChanged, this, [this](qint64 ms) {
         progress_->setPosition(static_cast<int>(ms));
         posLabel_->setText(formatTime(ms));
@@ -54,6 +64,9 @@ PlayerWindow::PlayerWindow(QWidget *parent)
     });
     connect(&core_, &media::PlayerCore::errorOccurred, this,
             [this](const QString &msg) { statusLabel_->setText(msg); });
+    connect(&core_, &media::PlayerCore::speedChanged, this, [this](double speed) {
+        showTempStatus(tr("倍速 %1x").arg(speed, 0, 'g', 2));
+    });
 
     connect(playBtn_, &QPushButton::clicked, &core_, &media::PlayerCore::toggle);
     connect(progress_, &ProgressSlider::seekRequested, &core_, &media::PlayerCore::seek);
@@ -122,12 +135,23 @@ void PlayerWindow::open(const QString &path)
     if (core_.open(path)) {
         statusLabel_->setText(path);
         setWindowTitle(path);
+        // 打开时应用全局配置的默认倍速
+        const auto &cfg = config::AppConfig::instance();
+        if (cfg.playbackSpeed > 0.0 && std::fabs(cfg.playbackSpeed - 1.0) > 1e-6)
+            core_.setSpeed(cfg.playbackSpeed);
         core_.play();
     }
 }
 
+void PlayerWindow::showTempStatus(const QString &text)
+{
+    statusLabel_->setText(text);
+    statusClearTimer_->start();
+}
+
 void PlayerWindow::keyPressEvent(QKeyEvent *event)
 {
+    const auto &cfg = config::AppConfig::instance();
     switch (event->key()) {
     case Qt::Key_Space:
         core_.toggle();
@@ -137,6 +161,52 @@ void PlayerWindow::keyPressEvent(QKeyEvent *event)
         emit backRequested();
         event->accept();
         return;
+    case Qt::Key_Left:
+        core_.seekRelative(-static_cast<qint64>(cfg.seekStepSec) * 1000);
+        showTempStatus(tr("后退 %1s").arg(cfg.seekStepSec));
+        event->accept();
+        return;
+    case Qt::Key_Right:
+        core_.seekRelative(static_cast<qint64>(cfg.seekStepSec) * 1000);
+        showTempStatus(tr("前进 %1s").arg(cfg.seekStepSec));
+        event->accept();
+        return;
+    case Qt::Key_Up: {
+        const double v = systemVolume_.adjust(cfg.volumeStepPercent);
+        if (v >= 0)
+            showTempStatus(tr("音量 %1%").arg(static_cast<int>(v + 0.5)));
+        else
+            showTempStatus(tr("系统音量不可用"));
+        event->accept();
+        return;
+    }
+    case Qt::Key_Down: {
+        const double v = systemVolume_.adjust(-cfg.volumeStepPercent);
+        if (v >= 0)
+            showTempStatus(tr("音量 %1%").arg(static_cast<int>(v + 0.5)));
+        else
+            showTempStatus(tr("系统音量不可用"));
+        event->accept();
+        return;
+    }
+    case Qt::Key_BracketLeft: {
+        // 倍速：0.25x 起，按 0.25 递减，最低 0.25
+        double s = core_.speed() - 0.25;
+        if (s < 0.25)
+            s = 4.0;
+        core_.setSpeed(s);
+        event->accept();
+        return;
+    }
+    case Qt::Key_BracketRight: {
+        // 倍速：+0.25，到 4.0 后回 1.0
+        double s = core_.speed() + 0.25;
+        if (s > 4.0 + 1e-6)
+            s = 1.0;
+        core_.setSpeed(s);
+        event->accept();
+        return;
+    }
     default:
         break;
     }

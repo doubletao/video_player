@@ -50,6 +50,14 @@ void AudioOutput::stop()
     running_ = false;
 }
 
+void AudioOutput::seekReset(double newStartPts)
+{
+    QMutexLocker lock(&mutex_);
+    startPts_ = newStartPts;
+    readPos_ = 0;
+    writePos_ = 0;
+}
+
 void AudioOutput::suspend()
 {
     if (output_ && output_->state() == QAudio::ActiveState)

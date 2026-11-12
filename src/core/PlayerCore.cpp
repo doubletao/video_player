@@ -1,16 +1,36 @@
 #include "core/PlayerCore.h"
 
+#include "core/AudioTempo.h"
 #include "core/VideoRenderer.h"
 
 #include <QAudioDeviceInfo>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QThread>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace media {
 
 namespace {
+
+// M2 临时诊断（VIDEO_PLAYER_TEST_M2 时写入）；demux/主线程可能并发调用，须加锁
+void diagLog(const char *msg)
+{
+    if (!qEnvironmentVariableIsSet("VIDEO_PLAYER_TEST_M2"))
+        return;
+    static QMutex logMutex;
+    QMutexLocker lock(&logMutex);
+    QFile f(QDir::temp().filePath(QStringLiteral("video_player_m2_diag.txt")));
+    f.open(QIODevice::Append);
+    f.write(msg);
+    f.write("\n");
+}
 
 double framePtsSec(const AVFrame *frame, AVRational tb)
 {
@@ -121,19 +141,24 @@ bool PlayerCore::open(const QString &path)
 
 void PlayerCore::close()
 {
+    diagLog("close: begin");
     stopThreads();
+    diagLog("close: threads joined");
 
     if (audioOut_) {
+        // 线程已停止，主线程直接删除；deleteLater 在事件循环退出时可能不来得及处理
         audioOut_->stop();
-        audioOut_->deleteLater();
+        delete audioOut_;
         audioOut_ = nullptr;
     }
+    diagLog("close: audioOut deleted");
 
     videoPackets_.flush();
     audioPackets_.flush();
     videoCodec_.reset();
     audioCodec_.reset();
     fmt_.reset();
+    diagLog("close: codecs reset");
 
     posTimer_->stop();
     hasAudio_ = false;
@@ -143,6 +168,7 @@ void PlayerCore::close()
     paused_ = true;
     playing_ = false;
     eof_ = false;
+    diagLog("close: end");
 }
 
 void PlayerCore::startThreads()
@@ -157,23 +183,33 @@ void PlayerCore::startThreads()
 
 void PlayerCore::stopThreads()
 {
+    diagLog("stopThreads: begin");
     quit_ = true;
-    seekRequested_ = true;
+    // 不设 seekRequested_：会触发 demuxLoop 在关闭期间执行 doSeek，
+    // 与退出中的 audio/video 线程竞争 avcodec_flush_buffers 导致堆损坏
     seekCv_.notify_all();
     videoPackets_.abort();
     audioPackets_.abort();
+    diagLog("stopThreads: queues aborted");
 
-    if (demuxThread_.joinable())
+    if (demuxThread_.joinable()) {
         demuxThread_.join();
-    if (videoThread_.joinable())
+        diagLog("stopThreads: demux joined");
+    }
+    if (videoThread_.joinable()) {
         videoThread_.join();
-    if (audioThread_.joinable())
+        diagLog("stopThreads: video joined");
+    }
+    if (audioThread_.joinable()) {
         audioThread_.join();
+        diagLog("stopThreads: audio joined");
+    }
 
     videoPackets_.start();
     audioPackets_.start();
     seekRequested_ = false;
     eof_ = false;
+    diagLog("stopThreads: end");
 }
 
 void PlayerCore::play()
@@ -204,9 +240,9 @@ void PlayerCore::pause()
     playing_ = false;
     {
         std::lock_guard<std::mutex> lock(clockMutex_);
-        // 主时钟为外部时钟，暂停时冻结
+        // 主时钟为外部时钟，暂停时冻结（含倍速）
         if (extTimer_.isValid()) {
-            extBasePts_ += extTimer_.elapsed() / 1000.0;
+            extBasePts_ += extTimer_.elapsed() / 1000.0 * speed_.load();
             extTimer_.invalidate();
         }
     }
@@ -231,12 +267,57 @@ void PlayerCore::seek(qint64 ms)
         return;
     ms = std::clamp<qint64>(ms, 0, durationMs());
     seekTargetMs_ = ms;
+    seekGen_.fetch_add(1, std::memory_order_acq_rel);
     seekRequested_ = true;
     seekCv_.notify_all();
 }
 
+void PlayerCore::seekRelative(qint64 deltaMs)
+{
+    seek(positionMs() + deltaMs);
+}
+
+void PlayerCore::setSpeed(double speed)
+{
+    speed = std::clamp(speed, 0.25, 4.0);
+    const double prev = speed_.load();
+    if (std::fabs(speed - prev) < 1e-6)
+        return;
+
+    {
+        std::lock_guard<std::mutex> lock(clockMutex_);
+        // 以当前时钟位置为基准重启，避免变速瞬间跳变
+        double cur = extBasePts_;
+        qint64 elapsedMs = 0;
+        if (!paused_ && extTimer_.isValid()) {
+            elapsedMs = extTimer_.elapsed();
+            cur += elapsedMs / 1000.0 * prev;
+        }
+        char buf[160];
+        snprintf(buf, sizeof(buf),
+                 "setSpeed prev=%.3f new=%.3f base_before=%.3f elapsed_ms=%lld base_after=%.3f paused=%d",
+                 prev, speed, extBasePts_, static_cast<long long>(elapsedMs), cur,
+                 paused_ ? 1 : 0);
+        diagLog(buf);
+        extBasePts_ = cur;
+        // 先改 speed_ 再重启计时，保证 masterClock 读到一致状态
+        speed_ = speed;
+        extTimer_.invalidate();
+        if (!paused_)
+            extTimer_.start();
+    }
+    pendingAudioSpeed_ = speed;
+    emit speedChanged(speed);
+}
+
 void PlayerCore::doSeek(qint64 ms)
 {
+    {
+        char buf[120];
+        snprintf(buf, sizeof(buf), "doSeek ms=%lld gen=%llu", static_cast<long long>(ms),
+                 static_cast<unsigned long long>(seekGen_.load()));
+        diagLog(buf);
+    }
     const double sec = ms / 1000.0;
     const int streamIndex = videoStream_ >= 0 ? videoStream_ : audioStream_;
     const int64_t seekTs =
@@ -260,15 +341,21 @@ void PlayerCore::doSeek(qint64 ms)
             extTimer_.start();
     }
     if (audioOut_ && hasAudio_) {
-        QAudioFormat fmt = audioOut_->format();
-        if (fmt.sampleRate() <= 0) {
-            fmt = QAudioDeviceInfo::defaultOutputDevice().preferredFormat();
+        // seek 轻量重置（任意线程，mutex 保护）；设备已在跑则不重建 QAudioOutput
+        // 全量 start 会阻塞主线程数百 ms~数秒，导致 QTimer 迟到、测试误判
+        if (audioOut_->active()) {
+            audioOut_->seekReset(sec);
+        } else {
+            QAudioFormat fmt = audioOut_->format();
+            if (fmt.sampleRate() <= 0)
+                fmt = QAudioDeviceInfo::defaultOutputDevice().preferredFormat();
+            QMetaObject::invokeMethod(
+                audioOut_, [ao = audioOut_, fmt, sec] { ao->start(fmt, sec); },
+                Qt::QueuedConnection);
         }
-        audioOut_->start(fmt, sec);
     }
 
-    seekRequested_ = false;
-    seekCv_.notify_all();
+    // seekRequested_ 的清除由 demuxLoop 按 seekGen 决定，避免覆盖新请求
     emit positionChanged(ms);
 }
 
@@ -284,12 +371,11 @@ qint64 PlayerCore::durationMs() const
 
 double PlayerCore::masterClock() const
 {
-    // 外部时钟为主：播放中由 extTimer 稳定推进，不依赖音频设备时钟
-    // （部分环境 QAudioOutput::processedUSecs 不走，会导致视频死等）
+    // 外部时钟 × 倍速：不依赖音频设备时钟（processedUSecs 部分环境不走）
     std::lock_guard<std::mutex> lock(clockMutex_);
     double c = extBasePts_;
     if (!paused_ && extTimer_.isValid())
-        c += extTimer_.elapsed() / 1000.0;
+        c += extTimer_.elapsed() / 1000.0 * speed_.load();
     return std::clamp(c, 0.0, durationSec_);
 }
 
@@ -306,9 +392,17 @@ void PlayerCore::updatePosition()
 
 void PlayerCore::demuxLoop()
 {
+    diagLog(qPrintable(QStringLiteral("demuxLoop tid=%1")
+                           .arg(reinterpret_cast<quintptr>(QThread::currentThreadId()))));
     while (!quit_) {
         if (seekRequested_) {
-            doSeek(seekTargetMs_);
+            if (quit_)
+                break;
+            const quint64 gen = seekGen_.load(std::memory_order_acquire);
+            doSeek(seekTargetMs_.load());
+            // 仅当期间没有更新的 seek 时才清除标记，否则立即处理新请求
+            if (seekGen_.load(std::memory_order_acquire) == gen)
+                seekRequested_ = false;
             continue;
         }
         if (paused_) {
@@ -351,9 +445,8 @@ void PlayerCore::demuxLoop()
             target = &audioPackets_;
 
         if (target) {
-            // push 接管所有权；失败时已内部 free
-            if (!target->push(pkt))
-                av_packet_free(&pkt);
+            // push 接管所有权：成功入队，abort 失败时内部已 free，勿再释放
+            target->push(pkt);
         } else {
             av_packet_free(&pkt);
         }
@@ -362,6 +455,8 @@ void PlayerCore::demuxLoop()
 
 void PlayerCore::videoLoop()
 {
+    diagLog(qPrintable(QStringLiteral("videoLoop tid=%1")
+                           .arg(reinterpret_cast<quintptr>(QThread::currentThreadId()))));
     FramePtr frame(av_frame_alloc());
     if (!frame)
         return;
@@ -480,15 +575,61 @@ void PlayerCore::videoLoop()
 
 void PlayerCore::audioLoop()
 {
-    // 首帧时初始化 swr + AudioOutput
+    diagLog(qPrintable(QStringLiteral("audioLoop tid=%1")
+                           .arg(reinterpret_cast<quintptr>(QThread::currentThreadId()))));
+    // 首帧时初始化 swr + AudioOutput + atempo
     SwrPtr swr;
+    AudioTempo tempo;
+    double appliedSpeed = 1.0;
     FramePtr frame(av_frame_alloc());
     if (!frame)
         return;
 
+    // 处理一帧解码音频到设备 PCM（经可选 atempo + swr）
+    auto pump = [&](AVFrame *in) {
+        AVCodecContext *ctx = audioCodec_.get();
+        if (!audioOut_ || !swr)
+            return;
+
+        const int outCh = audioOut_->format().channelCount();
+        const int bytesPerSample = audioOut_->format().sampleSize() / 8;
+        const int maxOut = swr_get_out_samples(swr.get(), in->nb_samples);
+        if (maxOut <= 0)
+            return;
+        static int pumpLogged = 0;
+        if (pumpLogged < 5) {
+            char b[120];
+            snprintf(b, sizeof(b),
+                     "pump nb=%d maxOut=%d fmt=%d ch=%d bps=%d data0=%p", in->nb_samples,
+                     maxOut, in->format, in->ch_layout.nb_channels, bytesPerSample,
+                     static_cast<const void *>(in->data[0]));
+            diagLog(b);
+            ++pumpLogged;
+        }
+        QByteArray pcm(maxOut * outCh * bytesPerSample, Qt::Uninitialized);
+        uint8_t *outPlane[1] = {reinterpret_cast<uint8_t *>(pcm.data())};
+        if (!in->data[0] && in->nb_samples > 0) {
+            char b[120];
+            snprintf(b, sizeof(b),
+                     "pump NULL data0 nb=%d fmt=%d ext=%d ch=%d", in->nb_samples, in->format,
+                     in->extended_data != in->data, in->ch_layout.nb_channels);
+            diagLog(b);
+            return;
+        }
+        const int got = swr_convert(swr.get(), outPlane, maxOut,
+                                    const_cast<const uint8_t **>(in->data), in->nb_samples);
+        if (got < 0) {
+            char b[80];
+            snprintf(b, sizeof(b), "swr_convert err=%d", got);
+            diagLog(b);
+        }
+        if (got > 0)
+            audioOut_->writePCM(pcm.constData(), got * outCh * bytesPerSample);
+        Q_UNUSED(ctx);
+    };
+
     while (!quit_) {
         if (seekRequested_) {
-            // 同视频线程：排空避免 demux push 死锁
             while (AVPacket *pkt = audioPackets_.tryPop())
                 av_packet_free(&pkt);
             QThread::msleep(5);
@@ -502,6 +643,26 @@ void PlayerCore::audioLoop()
             continue;
         }
 
+        // 应用待生效倍速
+        const double wantSpeed = pendingAudioSpeed_.load();
+        if (std::fabs(wantSpeed - appliedSpeed) > 1e-6) {
+            appliedSpeed = wantSpeed;
+            char buf[80];
+            snprintf(buf, sizeof(buf), "audio tempo configure speed=%.3f", appliedSpeed);
+            diagLog(buf);
+            if (audioCodec_) {
+                const bool ok = tempo.configure(
+                    appliedSpeed, audioCodec_->sample_rate,
+                    static_cast<AVSampleFormat>(audioCodec_->sample_fmt),
+                    &audioCodec_->ch_layout);
+                snprintf(buf, sizeof(buf), "audio tempo configure ok=%d bypass=%d", ok ? 1 : 0,
+                         tempo.bypass() ? 1 : 0);
+                diagLog(buf);
+                if (!ok)
+                    tempo.configure(1.0, 0, AV_SAMPLE_FMT_NONE, nullptr);
+            }
+        }
+
         AVPacket *pkt = audioPackets_.pop();
         if (!pkt)
             break;
@@ -511,6 +672,8 @@ void PlayerCore::audioLoop()
         av_packet_free(&pkt);
         if (sendRet < 0 && sendRet != AVERROR_EOF)
             continue;
+        if (flush)
+            tempo.flushInput();
 
         while (!quit_ && !seekRequested_) {
             const int rec = avcodec_receive_frame(audioCodec_.get(), frame.get());
@@ -521,13 +684,12 @@ void PlayerCore::audioLoop()
 
             AVCodecContext *ctx = audioCodec_.get();
 
-            // 懒初始化输出与重采样
+            // 懒初始化输出与重采样（QAudioOutput 创建须回到主线程）
             if (!audioOut_ || !audioOut_->active()) {
                 if (!audioOut_)
                     break;
                 QAudioDeviceInfo info = QAudioDeviceInfo::defaultOutputDevice();
                 QAudioFormat deviceFmt = info.preferredFormat();
-                // 强制常见格式，避免驱动怪癖
                 if (deviceFmt.sampleSize() != 16 && deviceFmt.sampleSize() != 32)
                     deviceFmt = QAudioFormat();
                 if (deviceFmt.sampleRate() <= 0) {
@@ -545,9 +707,17 @@ void PlayerCore::audioLoop()
 
                 const double startPts = framePtsSec(frame.get(), ctx->pkt_timebase);
                 const double base = std::isnan(startPts) ? masterClock() : startPts;
-                if (!audioOut_->start(deviceFmt, base)) {
+
+                // 异步到主线程启动；启动完成前本帧直接丢弃，下一帧再试
+                bool started = false;
+                QMetaObject::invokeMethod(
+                    audioOut_,
+                    [ao = audioOut_, deviceFmt, base, &started] {
+                        started = ao->start(deviceFmt, base);
+                    },
+                    Qt::BlockingQueuedConnection);
+                if (!started)
                     break;
-                }
 
                 swr.reset();
                 SwrContext *raw = nullptr;
@@ -566,31 +736,51 @@ void PlayerCore::audioLoop()
                     else
                         swr_free(&raw);
                 }
+                // 输出格式确定后配置 tempo（在 swr 之前）
+                tempo.configure(appliedSpeed, ctx->sample_rate,
+                                static_cast<AVSampleFormat>(ctx->sample_fmt),
+                                &ctx->ch_layout);
             }
 
             if (!swr)
                 break;
 
-            // 重采样到设备格式
-            const int outRate = audioOut_->format().sampleRate();
-            const int outCh = audioOut_->format().channelCount();
-            const int maxOut = swr_get_out_samples(swr.get(), frame->nb_samples);
-            if (maxOut <= 0) {
-                av_frame_unref(frame.get());
-                continue;
+            if (tempo.bypass()) {
+                pump(frame.get());
+            } else {
+                const bool sent = tempo.sendFrame(frame.get());
+                if (!sent) {
+                    diagLog("audio sendFrame failed");
+                    pump(frame.get());
+                } else {
+                    int n = 0;
+                    while (AVFrame *out = tempo.receiveFrame()) {
+                        static int outLogged = 0;
+                        if (outLogged < 8) {
+                            char b[140];
+                            snprintf(b, sizeof(b),
+                                     "tempo out[%d] nb=%d fmt=%d data0=%p ch=%d", n,
+                                     out->nb_samples, out->format,
+                                     static_cast<const void *>(out->data[0]),
+                                     out->ch_layout.nb_channels);
+                            diagLog(b);
+                            ++outLogged;
+                        }
+                        pump(out);
+                        av_frame_free(&out);
+                        ++n;
+                    }
+                    static int logged = 0;
+                    if (logged < 3) {
+                        char b[80];
+                        snprintf(b, sizeof(b), "audio tempo out frames=%d nb_samples=%d", n,
+                                 frame->nb_samples);
+                        diagLog(b);
+                        ++logged;
+                    }
+                }
             }
-
-            const int bytesPerSample = audioOut_->format().sampleSize() / 8;
-            QByteArray pcm(maxOut * outCh * bytesPerSample, Qt::Uninitialized);
-            uint8_t *outPlane[1] = {reinterpret_cast<uint8_t *>(pcm.data())};
-            const int got = swr_convert(swr.get(), outPlane, maxOut,
-                                        const_cast<const uint8_t **>(frame->data),
-                                        frame->nb_samples);
-            if (got > 0)
-                audioOut_->writePCM(pcm.constData(), got * outCh * bytesPerSample);
-
             av_frame_unref(frame.get());
-            Q_UNUSED(outRate);
         }
     }
 }

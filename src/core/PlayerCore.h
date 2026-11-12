@@ -34,8 +34,13 @@ public:
 
     // 毫秒
     void seek(qint64 ms);
+    void seekRelative(qint64 deltaMs);
     qint64 positionMs() const;
     qint64 durationMs() const;
+
+    // 倍速 0.25-4.0
+    void setSpeed(double speed);
+    double speed() const { return speed_.load(); }
 
     void setRenderer(VideoRenderer *renderer) { renderer_ = renderer; }
 
@@ -45,6 +50,7 @@ signals:
     void stateChanged(bool playing);
     void endOfMedia();
     void errorOccurred(const QString &message);
+    void speedChanged(double speed);
 
 private:
     void demuxLoop();
@@ -78,14 +84,19 @@ private:
     std::atomic<bool> eof_{false};
     std::atomic<bool> seekRequested_{false};
     std::atomic<qint64> seekTargetMs_{0};
+    // seek 代数：doSeek 只清除同代请求，避免覆盖期间新到的 seek
+    std::atomic<quint64> seekGen_{0};
     std::mutex seekMutex_;
     std::condition_variable seekCv_;
 
     // 状态
     std::atomic<bool> paused_{true};
     std::atomic<bool> playing_{false};
+    std::atomic<double> speed_{1.0};
+    // 音频线程待应用的倍速（避免跨线程直接操作 filter）
+    std::atomic<double> pendingAudioSpeed_{1.0};
 
-    // 时钟：音频为 master；无音频时用外部时钟
+    // 时钟：外部时钟 × 倍速为主
     AudioOutput *audioOut_ = nullptr;
     double extBasePts_ = 0.0; // 外部时钟基准 pts（秒）
     QElapsedTimer extTimer_;  // 播放中累计

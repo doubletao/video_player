@@ -45,15 +45,18 @@ VideoRenderer::VideoRenderer(QWidget *parent)
 
 VideoRenderer::~VideoRenderer()
 {
-    makeCurrent();
-    if (glReady_) {
-        glDeleteTextures(1, &texY_);
-        glDeleteTextures(1, &texU_);
-        glDeleteTextures(1, &texV_);
-        if (vbo_)
-            glDeleteBuffers(1, &vbo_);
+    // 上下文可能已随父窗口销毁，避免 makeCurrent 访问空 context 导致崩溃
+    if (context()) {
+        makeCurrent();
+        if (glReady_) {
+            glDeleteTextures(1, &texY_);
+            glDeleteTextures(1, &texU_);
+            glDeleteTextures(1, &texV_);
+            if (vbo_)
+                glDeleteBuffers(1, &vbo_);
+        }
+        doneCurrent();
     }
-    doneCurrent();
 }
 
 void VideoRenderer::present(const media::SharedFrame &frame)

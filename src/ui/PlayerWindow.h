@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/PlayerCore.h"
+#include "core/SystemVolume.h"
 
 #include <QWidget>
 
@@ -28,6 +29,7 @@ protected:
 private:
     void setupUi();
     void updatePlayButton(bool playing);
+    void showTempStatus(const QString &text);
 
     VideoRenderer *renderer_ = nullptr;
     ProgressSlider *progress_ = nullptr;
@@ -37,4 +39,6 @@ private:
     QLabel *durLabel_ = nullptr;
     QLabel *statusLabel_ = nullptr;
     media::PlayerCore core_;
+    SystemVolume systemVolume_;
+    QTimer *statusClearTimer_ = nullptr;
 };
