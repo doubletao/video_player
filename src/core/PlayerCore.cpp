@@ -51,8 +51,11 @@ bool PlayerCore::open(const QString &path)
 {
     close();
 
+    // FFmpeg Windows 构建内部将 UTF-8 转宽字符，须传 UTF-8
+    const QByteArray utf8Path = path.toUtf8();
     AVFormatContext *raw = nullptr;
-    if (avformat_open_input(&raw, path.toUtf8().constData(), nullptr, nullptr) < 0) {
+    const int openRet = avformat_open_input(&raw, utf8Path.constData(), nullptr, nullptr);
+    if (openRet < 0) {
         emit errorOccurred(tr("无法打开文件：%1").arg(path));
         return false;
     }
@@ -181,7 +184,8 @@ void PlayerCore::play()
     playing_ = true;
     {
         std::lock_guard<std::mutex> lock(clockMutex_);
-        if (!hasAudio_ && !extTimer_.isValid())
+        // 音频未就绪前先用外部时钟兜底，避免视频同步卡死在 0
+        if (!extTimer_.isValid())
             extTimer_.start();
     }
     if (audioOut_)
@@ -200,7 +204,8 @@ void PlayerCore::pause()
     playing_ = false;
     {
         std::lock_guard<std::mutex> lock(clockMutex_);
-        if (!hasAudio_ && extTimer_.isValid()) {
+        // 主时钟为外部时钟，暂停时冻结
+        if (extTimer_.isValid()) {
             extBasePts_ += extTimer_.elapsed() / 1000.0;
             extTimer_.invalidate();
         }
@@ -245,6 +250,7 @@ void PlayerCore::doSeek(qint64 ms)
         avcodec_flush_buffers(videoCodec_.get());
     if (audioCodec_)
         avcodec_flush_buffers(audioCodec_.get());
+    eof_ = false; // seek 后可继续读包
 
     {
         std::lock_guard<std::mutex> lock(clockMutex_);
@@ -254,10 +260,9 @@ void PlayerCore::doSeek(qint64 ms)
             extTimer_.start();
     }
     if (audioOut_ && hasAudio_) {
-        QAudioDeviceInfo info = QAudioDeviceInfo::defaultOutputDevice();
         QAudioFormat fmt = audioOut_->format();
         if (fmt.sampleRate() <= 0) {
-            fmt = info.preferredFormat();
+            fmt = QAudioDeviceInfo::defaultOutputDevice().preferredFormat();
         }
         audioOut_->start(fmt, sec);
     }
@@ -279,11 +284,8 @@ qint64 PlayerCore::durationMs() const
 
 double PlayerCore::masterClock() const
 {
-    if (hasAudio_ && audioOut_ && audioOut_->active()) {
-        const double c = audioOut_->clock();
-        if (!std::isnan(c))
-            return std::clamp(c, 0.0, durationSec_);
-    }
+    // 外部时钟为主：播放中由 extTimer 稳定推进，不依赖音频设备时钟
+    // （部分环境 QAudioOutput::processedUSecs 不走，会导致视频死等）
     std::lock_guard<std::mutex> lock(clockMutex_);
     double c = extBasePts_;
     if (!paused_ && extTimer_.isValid())
@@ -366,6 +368,9 @@ void PlayerCore::videoLoop()
 
     while (!quit_) {
         if (seekRequested_) {
+            // 排空队列，否则 demux 可能阻塞在满队列 push，无法执行 doSeek（死锁）
+            while (AVPacket *pkt = videoPackets_.tryPop())
+                av_packet_free(&pkt);
             QThread::msleep(5);
             continue;
         }
@@ -399,6 +404,7 @@ void PlayerCore::videoLoop()
 
             // 同步：音频主时钟 / 外部时钟
             if (!std::isnan(pts)) {
+                const auto waitStart = std::chrono::steady_clock::now();
                 for (;;) {
                     if (quit_ || seekRequested_)
                         break;
@@ -412,6 +418,10 @@ void PlayerCore::videoLoop()
                     const double diff = pts - masterClock();
                     if (diff <= 0.001)
                         break; // 到点或略超前（容差 1ms）
+                    // 安全阀：时钟异常时最多等 200ms，避免永久卡死
+                    if (std::chrono::steady_clock::now() - waitStart >
+                        std::chrono::milliseconds(200))
+                        break;
                     if (diff > 0.100)
                         QThread::msleep(static_cast<unsigned>(diff * 1000.0 - 50));
                     else
@@ -478,6 +488,9 @@ void PlayerCore::audioLoop()
 
     while (!quit_) {
         if (seekRequested_) {
+            // 同视频线程：排空避免 demux push 死锁
+            while (AVPacket *pkt = audioPackets_.tryPop())
+                av_packet_free(&pkt);
             QThread::msleep(5);
             continue;
         }

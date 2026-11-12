@@ -46,6 +46,18 @@ public:
         return pkt;
     }
 
+    // 非阻塞取包；空队列返回 nullptr（seek 排空用，避免 flush 竞态死锁）
+    AVPacket *tryPop()
+    {
+        std::unique_lock<std::mutex> lock(m_);
+        if (q_.empty())
+            return nullptr;
+        AVPacket *pkt = q_.front();
+        q_.pop_front();
+        cv_.notify_all();
+        return pkt;
+    }
+
     void flush()
     {
         std::lock_guard<std::mutex> lock(m_);

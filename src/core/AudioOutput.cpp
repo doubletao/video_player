@@ -32,7 +32,7 @@ bool AudioOutput::start(const QAudioFormat &format, double startPts)
     output_ = new QAudioOutput(format_, this);
     output_->setBufferSize(format_.bytesForDuration(200000)); // 200ms
     resetBuffer();
-    device_->open(QIODevice::ReadOnly);
+    device_->open(QIODevice::ReadOnly | QIODevice::Unbuffered);
     output_->start(device_);
     running_ = (output_->state() != QAudio::StoppedState);
     return running_;
@@ -97,7 +97,8 @@ double AudioOutput::clock() const
 
 bool AudioOutput::active() const
 {
-    return running_ && output_ && output_->state() != QAudio::StoppedState;
+    // 仅 Active 视为可用；Idle/Stopped 时钟不走，避免视频同步死等
+    return running_ && output_ && output_->state() == QAudio::ActiveState;
 }
 
 void AudioOutput::resetBuffer()

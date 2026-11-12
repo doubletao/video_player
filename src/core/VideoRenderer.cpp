@@ -113,7 +113,10 @@ void VideoRenderer::initializeGL()
     glBindBuffer(GL_ARRAY_BUFFER, vbo_);
     glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
 
-    ensureProgram();
+    if (!ensureProgram()) {
+        glReady_ = false;
+        return;
+    }
     glReady_ = true;
 }
 
@@ -172,10 +175,13 @@ void VideoRenderer::uploadPending()
     }
 
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    // Y 平面可能带 stride padding，用 UNPACK_ROW_LENGTH 匹配
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, local.yStride);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, texY_);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_LUMINANCE, GL_UNSIGNED_BYTE,
                     local.y.constData());
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 
     const int cw = (w + 1) / 2;
     const int ch = (h + 1) / 2;
@@ -219,8 +225,11 @@ void VideoRenderer::drawQuad()
 void VideoRenderer::paintGL()
 {
     glClear(GL_COLOR_BUFFER_BIT);
-    if (!glReady_ || !texAllocated_)
+    if (!glReady_)
         return;
+    // 先上传再判断：texAllocated_ 由 uploadPending 置位，不能作为前置条件
     uploadPending();
+    if (!texAllocated_)
+        return;
     drawQuad();
 }
