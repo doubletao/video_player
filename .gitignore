@@ -1,0 +1,17 @@
+# build
+build/
+out/
+CMakeUserPresets.json
+
+# vcpkg
+vcpkg_installed/
+
+# ide
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+
+# misc
+*.log
