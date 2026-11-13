@@ -309,5 +309,123 @@ int main(int argc, char *argv[])
         });
     }
 
+    // M3 自动化冒烟：VIDEO_PLAYER_TEST_M3=1 <video> [srt]
+    // 覆盖：外挂字幕加载与查询、音轨枚举/切换、seek 后字幕刷新
+    if (qEnvironmentVariableIsSet("VIDEO_PLAYER_TEST_M3") && args.size() > 1) {
+        auto *core = player->core();
+        static QFile log(QDir::temp().filePath(QStringLiteral("video_player_m3_test.txt")));
+        log.open(QIODevice::WriteOnly | QIODevice::Truncate);
+        auto appendLog = [](const QString &line) {
+            QFile f(QDir::temp().filePath(QStringLiteral("video_player_m3_test.txt")));
+            f.open(QIODevice::Append);
+            QTextStream t(&f);
+            t << line << "\n";
+        };
+        appendLog(QStringLiteral("start path=%1").arg(args.at(1)));
+
+        // 若无外挂参数，写一份临时 SRT（cue 1.0s-3.0s）
+        QString srtPath = args.size() > 2 ? args.at(2) : QString();
+        if (srtPath.isEmpty()) {
+            srtPath = QDir::temp().filePath(QStringLiteral("m3_test.srt"));
+            QFile srt(srtPath);
+            srt.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text);
+            QTextStream ts(&srt);
+            ts << "1\n00:00:01,000 --> 00:00:03,000\nM3_HELLO_SUBTITLE\n\n";
+            ts << "2\n00:00:05,000 --> 00:00:07,000\nM3_SECOND_CUE\n";
+            srt.close();
+        }
+
+        // open 在命令行参数路径时已调用；确保字幕加载
+        QTimer::singleShot(200, [core, appendLog, srtPath] {
+            bool subLoad = core->loadExternalSubtitle(srtPath);
+            appendLog(QStringLiteral("loadExternal sub=%1 path=%2")
+                          .arg(subLoad ? 1 : 0)
+                          .arg(srtPath));
+
+            // 查询 cue：1.5s 应命中第一行
+            const QString t1 = core->subtitleTextAt(1500);
+            const QString t2 = core->subtitleTextAt(5500);
+            const QString t3 = core->subtitleTextAt(9000);
+            const bool okSub = t1.contains(QStringLiteral("M3_HELLO_SUBTITLE"))
+                               && t2.contains(QStringLiteral("M3_SECOND_CUE"))
+                               && t3.isEmpty();
+            appendLog(QStringLiteral("textAt t1500=%1 t5500=%2 t9000=%3 %4")
+                          .arg(t1, t2, t3)
+                          .arg(okSub ? QStringLiteral("SUB_PASS")
+                                     : QStringLiteral("SUB_FAIL")));
+
+            // 音轨枚举
+            const auto tracks = core->audioTracks();
+            appendLog(QStringLiteral("audioTracks n=%1 cur=%2")
+                          .arg(tracks.size())
+                          .arg(core->currentAudioTrack()));
+            const bool okEnum = !tracks.isEmpty() && core->currentAudioTrack() >= 0;
+            appendLog(okEnum ? QStringLiteral("ENUM_PASS") : QStringLiteral("ENUM_FAIL"));
+
+            // 字幕轨枚举（素材可能没有，仅记录）
+            appendLog(QStringLiteral("subtitleTracks n=%1")
+                          .arg(core->subtitleTracks().size()));
+
+            auto finish = [core, appendLog, okSub, okEnum, tracks](bool okSwitch) {
+                const bool pass = okSub && okEnum && okSwitch;
+                appendLog(pass ? QStringLiteral("M3_TEST PASS")
+                               : QStringLiteral("M3_TEST FAIL"));
+                core->close();
+                QCoreApplication::exit(pass ? 0 : 1);
+            };
+
+            if (tracks.size() >= 2) {
+                // 播放中切换到另一音轨
+                const int from = core->currentAudioTrack();
+                int to = -1;
+                for (const auto &t : tracks) {
+                    if (t.index != from) {
+                        to = t.index;
+                        break;
+                    }
+                }
+                core->play();
+                core->setAudioTrack(to);
+                QTimer::singleShot(800, [core, appendLog, from, to, finish] {
+                    const int now = core->currentAudioTrack();
+                    const qint64 pos = core->positionMs();
+                    const bool okSwitch = now == to && pos > 0;
+                    appendLog(QStringLiteral("switch from=%1 to=%2 now=%3 pos=%4 %5")
+                                  .arg(from)
+                                  .arg(to)
+                                  .arg(now)
+                                  .arg(pos)
+                                  .arg(okSwitch ? QStringLiteral("TRACK_PASS")
+                                                : QStringLiteral("TRACK_FAIL")));
+                    // seek 后字幕应仍可查询
+                    core->seek(1500);
+                    QTimer::singleShot(500, [core, appendLog, okSwitch, finish] {
+                        const QString after = core->subtitleTextAt(core->positionMs());
+                        const bool okSeekSub =
+                            after.contains(QStringLiteral("M3_HELLO_SUBTITLE"))
+                            || after.contains(QStringLiteral("M3_SECOND_CUE"));
+                        appendLog(QStringLiteral("seek subtitle=%1 ok=%2")
+                                      .arg(after)
+                                      .arg(okSeekSub ? 1 : 0));
+                        finish(okSwitch && okSeekSub);
+                    });
+                });
+            } else {
+                // 单音轨：只验证字幕 + seek
+                core->play();
+                core->seek(1500);
+                QTimer::singleShot(500, [core, appendLog, finish] {
+                    const QString after = core->subtitleTextAt(core->positionMs());
+                    const bool okSeekSub =
+                        after.contains(QStringLiteral("M3_HELLO_SUBTITLE"));
+                    appendLog(QStringLiteral("single-track seek subtitle=%1 ok=%2")
+                                  .arg(after)
+                                  .arg(okSeekSub ? 1 : 0));
+                    finish(okSeekSub);
+                });
+            }
+        });
+    }
+
     return app.exec();
 }

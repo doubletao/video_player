@@ -7,13 +7,19 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QRegularExpression>
 #include <QThread>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+
+extern "C" {
+#include <libavutil/avutil.h>
+}
 
 namespace media {
 
@@ -52,6 +58,47 @@ AVSampleFormat toAVSampleFmt(QAudioFormat::SampleType type, int size)
     return AV_SAMPLE_FMT_S16;
 }
 
+QString streamMeta(AVStream *st, const char *key)
+{
+    AVDictionaryEntry *e = av_dict_get(st->metadata, key, nullptr, 0);
+    return e && e->value ? QString::fromUtf8(e->value) : QString();
+}
+
+// AVSubtitle 矩形 → 纯文本；bitmap 跳过
+QString rectText(const AVSubtitleRect *r)
+{
+    if (!r)
+        return QString();
+    if (r->type == SUBTITLE_TEXT && r->text)
+        return QString::fromUtf8(r->text).trimmed();
+    if (r->type == SUBTITLE_ASS && r->ass) {
+        // ass 字段常为完整 Dialogue 或含覆盖标签的正文
+        QString s = QString::fromUtf8(r->ass);
+        static const QRegularExpression tagRe(QStringLiteral(R"(\{[^}]*\})"));
+        s.replace(tagRe, QString());
+        s.replace(QStringLiteral("\\N"), QStringLiteral("\n"));
+        s.replace(QStringLiteral("\\n"), QStringLiteral("\n"));
+        s.replace(QStringLiteral("\\h"), QStringLiteral(" "));
+        // 若含 ASS 头字段（>=8 个逗号），取最后一列文本
+        const int commas = s.count(QLatin1Char(','));
+        if (commas >= 8) {
+            const int idx = s.indexOf(QStringLiteral(",,"), 0);
+            Q_UNUSED(idx);
+            // 从右数第 8 个逗号之后为 Text（Layer..Effect 共 8 列含起始）
+            int pos = s.size();
+            for (int n = 0; n < 8; ++n) {
+                pos = s.lastIndexOf(QLatin1Char(','), pos - 1);
+                if (pos < 0)
+                    break;
+            }
+            if (pos >= 0)
+                s = s.mid(pos + 1);
+        }
+        return s.trimmed();
+    }
+    return QString();
+}
+
 } // namespace
 
 PlayerCore::PlayerCore(QObject *parent)
@@ -65,6 +112,24 @@ PlayerCore::PlayerCore(QObject *parent)
 PlayerCore::~PlayerCore()
 {
     close();
+}
+
+bool PlayerCore::openCodecContext(int streamIndex, CodecContextPtr &out)
+{
+    if (!fmt_ || streamIndex < 0 || streamIndex >= static_cast<int>(fmt_->nb_streams))
+        return false;
+    AVStream *st = fmt_->streams[streamIndex];
+    const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
+    if (!codec)
+        return false;
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    if (!ctx)
+        return false;
+    out.reset(ctx);
+    if (avcodec_parameters_to_context(ctx, st->codecpar) < 0)
+        return false;
+    ctx->pkt_timebase = st->time_base;
+    return avcodec_open2(ctx, codec, nullptr) >= 0;
 }
 
 bool PlayerCore::open(const QString &path)
@@ -94,29 +159,23 @@ bool PlayerCore::open(const QString &path)
         return false;
     }
 
-    auto openCodec = [this](int streamIndex, CodecContextPtr &out) -> bool {
-        AVStream *st = fmt_->streams[streamIndex];
-        const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
-        if (!codec)
-            return false;
-        AVCodecContext *ctx = avcodec_alloc_context3(codec);
-        if (!ctx)
-            return false;
-        out.reset(ctx);
-        if (avcodec_parameters_to_context(ctx, st->codecpar) < 0)
-            return false;
-        ctx->pkt_timebase = st->time_base;
-        return avcodec_open2(ctx, codec, nullptr) >= 0;
-    };
-
-    if (hasVideo_ && !openCodec(videoStream_, videoCodec_)) {
+    if (hasVideo_ && !openCodecContext(videoStream_, videoCodec_)) {
         emit errorOccurred(tr("视频解码器打开失败"));
         return false;
     }
-    if (hasAudio_ && !openCodec(audioStream_, audioCodec_)) {
+    if (hasAudio_ && !openCodecContext(audioStream_, audioCodec_)) {
         emit errorOccurred(tr("音频解码器打开失败"));
         return false;
     }
+
+    // 内嵌字幕默认关闭；有轨时 tracksChanged 让 UI 可选
+    subtitleStream_ = -1;
+    subCodec_.reset();
+    pendingSubtitleStream_ = -2;
+    pendingAudioStream_ = -1;
+    subtitleProc_.clearAll();
+    lastSubText_.clear();
+    externalSubPath_.clear();
 
     durationSec_ = fmt_->duration > 0 ? fmt_->duration / static_cast<double>(AV_TIME_BASE) : 0.0;
     eof_ = false;
@@ -133,10 +192,27 @@ bool PlayerCore::open(const QString &path)
     if (hasAudio_)
         audioOut_ = new AudioOutput(this);
 
+    autoLoadExternalSubtitle(path);
+
     emit durationChanged(durationMs());
     emit positionChanged(0);
     emit stateChanged(false);
+    emit tracksChanged();
     return true;
+}
+
+void PlayerCore::autoLoadExternalSubtitle(const QString &videoPath)
+{
+    const QFileInfo fi(videoPath);
+    const QString base = fi.dir().filePath(fi.completeBaseName());
+    static const char *exts[] = {".srt", ".ass", ".ssa"};
+    for (const char *ext : exts) {
+        const QString cand = base + QLatin1String(ext);
+        if (QFile::exists(cand)) {
+            if (loadExternalSubtitle(cand))
+                break;
+        }
+    }
 }
 
 void PlayerCore::close()
@@ -146,7 +222,7 @@ void PlayerCore::close()
     diagLog("close: threads joined");
 
     if (audioOut_) {
-        // 线程已停止，主线程直接删除；deleteLater 在事件循环退出时可能不来得及处理
+        // 线程已停止，主线程直接删除；deleteLater 在事件循环退出时可能来不及处理
         audioOut_->stop();
         delete audioOut_;
         audioOut_ = nullptr;
@@ -157,13 +233,22 @@ void PlayerCore::close()
     audioPackets_.flush();
     videoCodec_.reset();
     audioCodec_.reset();
+    subCodec_.reset();
     fmt_.reset();
     diagLog("close: codecs reset");
+
+    subtitleProc_.clearAll();
+    lastSubText_.clear();
+    externalSubPath_.clear();
+    pendingSubtitleStream_ = -2;
+    pendingAudioStream_ = -1;
 
     posTimer_->stop();
     hasAudio_ = false;
     hasVideo_ = false;
-    videoStream_ = audioStream_ = -1;
+    videoStream_ = -1;
+    audioStream_ = -1;
+    subtitleStream_ = -1;
     durationSec_ = 0.0;
     paused_ = true;
     playing_ = false;
@@ -230,6 +315,7 @@ void PlayerCore::play()
         posTimer_->start();
     emit stateChanged(true);
     seekCv_.notify_all();
+    refreshSubtitle();
 }
 
 void PlayerCore::pause()
@@ -251,6 +337,7 @@ void PlayerCore::pause()
     posTimer_->stop();
     emit stateChanged(false);
     emit positionChanged(positionMs());
+    refreshSubtitle();
 }
 
 void PlayerCore::toggle()
@@ -319,7 +406,7 @@ void PlayerCore::doSeek(qint64 ms)
         diagLog(buf);
     }
     const double sec = ms / 1000.0;
-    const int streamIndex = videoStream_ >= 0 ? videoStream_ : audioStream_;
+    const int streamIndex = videoStream_ >= 0 ? videoStream_ : audioStream_.load();
     const int64_t seekTs =
         static_cast<int64_t>(sec / av_q2d(fmt_->streams[streamIndex]->time_base));
 
@@ -331,6 +418,10 @@ void PlayerCore::doSeek(qint64 ms)
         avcodec_flush_buffers(videoCodec_.get());
     if (audioCodec_)
         avcodec_flush_buffers(audioCodec_.get());
+    if (subCodec_)
+        avcodec_flush_buffers(subCodec_.get());
+    // 内嵌字幕 cue 按时间到达，seek 后重建
+    subtitleProc_.clearEmbedded();
     eof_ = false; // seek 后可继续读包
 
     {
@@ -357,6 +448,7 @@ void PlayerCore::doSeek(qint64 ms)
 
     // seekRequested_ 的清除由 demuxLoop 按 seekGen 决定，避免覆盖新请求
     emit positionChanged(ms);
+    refreshSubtitle();
 }
 
 qint64 PlayerCore::positionMs() const
@@ -382,9 +474,170 @@ double PlayerCore::masterClock() const
 void PlayerCore::updatePosition()
 {
     emit positionChanged(positionMs());
+    refreshSubtitle();
     if (durationSec_ > 0 && masterClock() >= durationSec_ - 0.05) {
         pause();
         emit endOfMedia();
+    }
+}
+
+// ---- 音轨 / 字幕 ----
+
+QList<TrackInfo> PlayerCore::audioTracks() const
+{
+    QList<TrackInfo> list;
+    if (!fmt_)
+        return list;
+    for (unsigned i = 0; i < fmt_->nb_streams; ++i) {
+        AVStream *st = fmt_->streams[i];
+        if (st->codecpar->codec_type != AVMEDIA_TYPE_AUDIO)
+            continue;
+        TrackInfo t;
+        t.index = static_cast<int>(i);
+        t.language = streamMeta(st, "language");
+        if (t.language.isEmpty())
+            t.language = streamMeta(st, "lang");
+        t.title = streamMeta(st, "title");
+        if (t.title.isEmpty()) {
+            // 常见：台配/日语等默认名
+            if (!t.language.isEmpty()) {
+                if (t.language.compare(QStringLiteral("chi"), Qt::CaseInsensitive) == 0
+                    || t.language.compare(QStringLiteral("zho"), Qt::CaseInsensitive) == 0)
+                    t.title = QStringLiteral("中文");
+                else if (t.language.compare(QStringLiteral("jpn"), Qt::CaseInsensitive) == 0)
+                    t.title = QStringLiteral("日本語");
+            }
+        }
+        list.append(t);
+    }
+    return list;
+}
+
+QList<TrackInfo> PlayerCore::subtitleTracks() const
+{
+    QList<TrackInfo> list;
+    if (!fmt_)
+        return list;
+    for (unsigned i = 0; i < fmt_->nb_streams; ++i) {
+        AVStream *st = fmt_->streams[i];
+        if (st->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE)
+            continue;
+        // 位图字幕（pgs/dvd）暂不支持显示
+        const AVCodecID id = st->codecpar->codec_id;
+        if (id != AV_CODEC_ID_SUBRIP && id != AV_CODEC_ID_ASS && id != AV_CODEC_ID_SSA
+            && id != AV_CODEC_ID_MOV_TEXT && id != AV_CODEC_ID_WEBVTT)
+            continue;
+        TrackInfo t;
+        t.index = static_cast<int>(i);
+        t.language = streamMeta(st, "language");
+        if (t.language.isEmpty())
+            t.language = streamMeta(st, "lang");
+        t.title = streamMeta(st, "title");
+        list.append(t);
+    }
+    return list;
+}
+
+void PlayerCore::setAudioTrack(int streamIndex)
+{
+    if (!fmt_ || streamIndex < 0)
+        return;
+    if (streamIndex >= static_cast<int>(fmt_->nb_streams))
+        return;
+    if (fmt_->streams[streamIndex]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO)
+        return;
+    if (streamIndex == audioStream_.load())
+        return;
+    pendingAudioStream_ = streamIndex;
+    seekCv_.notify_all();
+    emit tracksChanged();
+}
+
+void PlayerCore::setSubtitleTrack(int streamIndex)
+{
+    if (!fmt_)
+        return;
+    if (streamIndex >= 0) {
+        if (streamIndex >= static_cast<int>(fmt_->nb_streams))
+            return;
+        if (fmt_->streams[streamIndex]->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE)
+            return;
+    }
+    if (streamIndex == subtitleStream_.load())
+        return;
+    pendingSubtitleStream_ = streamIndex;
+    seekCv_.notify_all();
+    emit tracksChanged();
+}
+
+bool PlayerCore::loadExternalSubtitle(const QString &path)
+{
+    if (!subtitleProc_.loadFile(path))
+        return false;
+    externalSubPath_ = path;
+    refreshSubtitle();
+    emit tracksChanged();
+    return true;
+}
+
+void PlayerCore::clearExternalSubtitle()
+{
+    subtitleProc_.clearExternal();
+    externalSubPath_.clear();
+    refreshSubtitle();
+    emit tracksChanged();
+}
+
+bool PlayerCore::hasExternalSubtitle() const
+{
+    return subtitleProc_.hasExternal();
+}
+
+QString PlayerCore::subtitleTextAt(qint64 ms) const
+{
+    return subtitleProc_.textAt(ms);
+}
+
+void PlayerCore::decodeEmbeddedSubtitle(AVPacket *pkt)
+{
+    if (!subCodec_ || !pkt)
+        return;
+    AVSubtitle sub;
+    memset(&sub, 0, sizeof(sub));
+    int got = 0;
+    const int ret = avcodec_decode_subtitle2(subCodec_.get(), &sub, &got, pkt);
+    if (ret < 0 || !got) {
+        avsubtitle_free(&sub);
+        return;
+    }
+
+    AVStream *st = fmt_->streams[subtitleStream_.load()];
+    double ptsSec = ptsToSeconds(pkt->pts, st->time_base);
+    if (pkt->pts == AV_NOPTS_VALUE && sub.pts != AV_NOPTS_VALUE)
+        ptsSec = sub.pts / static_cast<double>(AV_TIME_BASE);
+    if (std::isnan(ptsSec) || ptsSec < 0)
+        ptsSec = masterClock();
+
+    const qint64 baseMs = static_cast<qint64>(ptsSec * 1000.0);
+    qint64 startMs = baseMs + static_cast<qint64>(sub.start_display_time);
+    qint64 endMs = baseMs + static_cast<qint64>(sub.end_display_time);
+    if (endMs <= startMs)
+        endMs = startMs + 3000; // 部分解码器不给结束时间，默认 3s
+
+    for (unsigned i = 0; i < sub.num_rects; ++i) {
+        const QString text = rectText(sub.rects[i]);
+        if (!text.isEmpty())
+            subtitleProc_.appendEmbeddedCue({startMs, endMs, text});
+    }
+    avsubtitle_free(&sub);
+}
+
+void PlayerCore::refreshSubtitle()
+{
+    const QString text = subtitleProc_.textAt(positionMs());
+    if (text != lastSubText_) {
+        lastSubText_ = text;
+        emit subtitleTextChanged(text);
     }
 }
 
@@ -395,6 +648,25 @@ void PlayerCore::demuxLoop()
     diagLog(qPrintable(QStringLiteral("demuxLoop tid=%1")
                            .arg(reinterpret_cast<quintptr>(QThread::currentThreadId()))));
     while (!quit_) {
+        // 字幕轨切换：demux 线程独占 subCodec_
+        const int subTo = pendingSubtitleStream_.exchange(-2);
+        if (subTo != -2 && !quit_) {
+            subtitleProc_.clearEmbedded();
+            if (subTo >= 0) {
+                subCodec_.reset();
+                if (openCodecContext(subTo, subCodec_)) {
+                    subtitleStream_ = subTo;
+                } else {
+                    subtitleStream_ = -1;
+                    emit errorOccurred(tr("字幕解码器打开失败"));
+                }
+            } else {
+                subCodec_.reset();
+                subtitleStream_ = -1;
+            }
+            emit tracksChanged();
+        }
+
         if (seekRequested_) {
             if (quit_)
                 break;
@@ -408,14 +680,16 @@ void PlayerCore::demuxLoop()
         if (paused_) {
             std::unique_lock<std::mutex> lock(seekMutex_);
             seekCv_.wait_for(lock, std::chrono::milliseconds(50), [this] {
-                return quit_ || !paused_ || seekRequested_;
+                return quit_ || !paused_ || seekRequested_
+                       || pendingSubtitleStream_.load() != -2;
             });
             continue;
         }
         if (eof_) {
             std::unique_lock<std::mutex> lock(seekMutex_);
             seekCv_.wait_for(lock, std::chrono::milliseconds(50), [this] {
-                return quit_ || seekRequested_;
+                return quit_ || seekRequested_
+                       || pendingSubtitleStream_.load() != -2;
             });
             continue;
         }
@@ -438,10 +712,17 @@ void PlayerCore::demuxLoop()
             continue;
         }
 
+        // 字幕包：本线程解码后存 cue，不入音视频队列
+        if (subtitleStream_ >= 0 && pkt->stream_index == subtitleStream_.load()) {
+            decodeEmbeddedSubtitle(pkt);
+            av_packet_free(&pkt);
+            continue;
+        }
+
         PacketQueue *target = nullptr;
         if (pkt->stream_index == videoStream_)
             target = &videoPackets_;
-        else if (pkt->stream_index == audioStream_)
+        else if (pkt->stream_index == audioStream_.load())
             target = &audioPackets_;
 
         if (target) {
@@ -629,6 +910,33 @@ void PlayerCore::audioLoop()
     };
 
     while (!quit_) {
+        // 音轨切换：本线程独占 audioCodec_，demux 只写 pending
+        const int switchTo = pendingAudioStream_.exchange(-1);
+        if (switchTo >= 0 && switchTo != audioStream_.load() && !quit_) {
+            // 暂停路由，排空旧包
+            audioStream_ = -1;
+            while (AVPacket *p = audioPackets_.tryPop())
+                av_packet_free(&p);
+            audioCodec_.reset();
+            if (openCodecContext(switchTo, audioCodec_)) {
+                audioStream_ = switchTo;
+                // 重建输出链：格式可能变化
+                swr.reset();
+                tempo.configure(1.0, 0, AV_SAMPLE_FMT_NONE, nullptr);
+                appliedSpeed = pendingAudioSpeed_.load();
+                if (audioOut_) {
+                    QMetaObject::invokeMethod(
+                        audioOut_, [ao = audioOut_] { ao->stop(); },
+                        Qt::BlockingQueuedConnection);
+                }
+                diagLog("audio track switched");
+                emit tracksChanged();
+            } else {
+                diagLog("audio track switch open failed");
+                emit errorOccurred(tr("音轨切换失败：解码器打开失败"));
+            }
+        }
+
         if (seekRequested_) {
             while (AVPacket *pkt = audioPackets_.tryPop())
                 av_packet_free(&pkt);
@@ -638,7 +946,7 @@ void PlayerCore::audioLoop()
         if (paused_) {
             std::unique_lock<std::mutex> lock(seekMutex_);
             seekCv_.wait_for(lock, std::chrono::milliseconds(30), [this] {
-                return quit_ || !paused_ || seekRequested_;
+                return quit_ || !paused_ || seekRequested_ || pendingAudioStream_.load() >= 0;
             });
             continue;
         }

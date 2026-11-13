@@ -1,7 +1,11 @@
 #include "core/VideoRenderer.h"
 
+#include "config/AppConfig.h"
+
+#include <QFontMetrics>
 #include <QMutexLocker>
 #include <QOpenGLShader>
+#include <QPainter>
 #include <cstring>
 
 namespace {
@@ -86,6 +90,17 @@ void VideoRenderer::present(const media::SharedFrame &frame)
         frameDirty_ = true;
     }
     // 跨线程安全：在 GUI 线程触发重绘
+    QMetaObject::invokeMethod(this, "update", Qt::QueuedConnection);
+}
+
+void VideoRenderer::setSubtitleText(const QString &text)
+{
+    {
+        QMutexLocker lock(&mutex_);
+        if (subtitleText_ == text)
+            return;
+        subtitleText_ = text;
+    }
     QMetaObject::invokeMethod(this, "update", Qt::QueuedConnection);
 }
 
@@ -235,4 +250,91 @@ void VideoRenderer::paintGL()
     if (!texAllocated_)
         return;
     drawQuad();
+
+    QString sub;
+    {
+        QMutexLocker lock(&mutex_);
+        sub = subtitleText_;
+    }
+    if (!sub.isEmpty())
+        drawSubtitleOverlay();
+}
+
+void VideoRenderer::drawSubtitleOverlay()
+{
+    const auto &style = config::AppConfig::instance().subtitle;
+    QString text;
+    {
+        QMutexLocker lock(&mutex_);
+        text = subtitleText_;
+    }
+    if (text.isEmpty())
+        return;
+
+    QPainter p(this);
+    p.setRenderHint(QPainter::TextAntialiasing, true);
+
+    QFont font(style.fontFamily, style.fontSize);
+    font.setBold(true);
+    p.setFont(font);
+    const QFontMetrics fm(font);
+
+    const int margin = qMax(16, height() / 20);
+    const int maxW = width() - margin * 2;
+    // 手动换行（QPainter 不自动 wrap）
+    QStringList lines;
+    for (const QString &raw : text.split(QLatin1Char('\n'))) {
+        QString line;
+        for (int i = 0; i < raw.size(); ++i) {
+            const QString trial = line + raw.at(i);
+            if (fm.horizontalAdvance(trial) > maxW && !line.isEmpty()) {
+                lines.append(line);
+                line = raw.at(i);
+            } else {
+                line = trial;
+            }
+        }
+        if (!line.isEmpty())
+            lines.append(line);
+    }
+    if (lines.isEmpty())
+        return;
+
+    const int lineH = fm.height() + 2;
+    const int blockH = lineH * lines.size();
+    const bool top = style.position == QLatin1String("top");
+    int y = top ? margin : height() - margin - blockH;
+
+    if (style.background) {
+        int maxW2 = 0;
+        for (const QString &l : lines)
+            maxW2 = qMax(maxW2, fm.horizontalAdvance(l));
+        const QRect bg(qMax(0, (width() - maxW2) / 2 - 8), y - 4, qMin(width(), maxW2 + 16),
+                       blockH + 8);
+        p.fillRect(bg, QColor(0, 0, 0, 160));
+    }
+
+    QColor fill(style.color);
+    if (!fill.isValid())
+        fill = Qt::white;
+    QColor outline = style.outline > 0 ? QColor(0, 0, 0, 220) : QColor(0, 0, 0, 0);
+    const int ow = qMax(0, style.outline);
+
+    for (const QString &line : lines) {
+        const int w = fm.horizontalAdvance(line);
+        const int x = (width() - w) / 2;
+        if (ow > 0) {
+            p.setPen(outline);
+            for (int dx = -ow; dx <= ow; ++dx) {
+                for (int dy = -ow; dy <= ow; ++dy) {
+                    if (dx == 0 && dy == 0)
+                        continue;
+                    p.drawText(x + dx, y + fm.ascent() + dy, line);
+                }
+            }
+        }
+        p.setPen(fill);
+        p.drawText(x, y + fm.ascent(), line);
+        y += lineH;
+    }
 }

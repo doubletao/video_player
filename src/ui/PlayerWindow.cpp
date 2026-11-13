@@ -4,11 +4,14 @@
 #include "core/VideoRenderer.h"
 #include "ui/ProgressSlider.h"
 
+#include <QFileDialog>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QMenu>
 #include <QPushButton>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <cmath>
 
@@ -67,6 +70,10 @@ PlayerWindow::PlayerWindow(QWidget *parent)
     connect(&core_, &media::PlayerCore::speedChanged, this, [this](double speed) {
         showTempStatus(tr("倍速 %1x").arg(speed, 0, 'g', 2));
     });
+    connect(&core_, &media::PlayerCore::subtitleTextChanged, renderer_,
+            &VideoRenderer::setSubtitleText);
+    connect(&core_, &media::PlayerCore::tracksChanged, this,
+            &PlayerWindow::rebuildTrackMenus);
 
     connect(playBtn_, &QPushButton::clicked, &core_, &media::PlayerCore::toggle);
     connect(progress_, &ProgressSlider::seekRequested, &core_, &media::PlayerCore::seek);
@@ -108,6 +115,22 @@ void PlayerWindow::setupUi()
     btnRow->addStretch(1);
     btnRow->addWidget(statusLabel_, 1);
     btnRow->addStretch(1);
+
+    audioMenu_ = new QMenu(tr("音轨"), controlBar);
+    subtitleMenu_ = new QMenu(tr("字幕"), controlBar);
+    audioBtn_ = new QToolButton(controlBar);
+    audioBtn_->setText(tr("音轨"));
+    audioBtn_->setMenu(audioMenu_);
+    audioBtn_->setPopupMode(QToolButton::InstantPopup);
+    audioBtn_->setFixedWidth(72);
+    subtitleBtn_ = new QToolButton(controlBar);
+    subtitleBtn_->setText(tr("字幕"));
+    subtitleBtn_->setMenu(subtitleMenu_);
+    subtitleBtn_->setPopupMode(QToolButton::InstantPopup);
+    subtitleBtn_->setFixedWidth(72);
+    btnRow->addWidget(audioBtn_);
+    btnRow->addWidget(subtitleBtn_);
+
     btnRow->addWidget(durLabel_);
     controls->addLayout(btnRow);
 
@@ -139,8 +162,81 @@ void PlayerWindow::open(const QString &path)
         const auto &cfg = config::AppConfig::instance();
         if (cfg.playbackSpeed > 0.0 && std::fabs(cfg.playbackSpeed - 1.0) > 1e-6)
             core_.setSpeed(cfg.playbackSpeed);
+        rebuildTrackMenus();
         core_.play();
     }
+}
+
+void PlayerWindow::rebuildTrackMenus()
+{
+    // 音轨
+    audioMenu_->clear();
+    const auto audioTracks = core_.audioTracks();
+    const int curAudio = core_.currentAudioTrack();
+    for (const auto &t : audioTracks) {
+        QAction *a = audioMenu_->addAction(t.displayLabel());
+        a->setCheckable(true);
+        a->setChecked(t.index == curAudio);
+        const int idx = t.index;
+        connect(a, &QAction::triggered, this, [this, idx] {
+            core_.setAudioTrack(idx);
+            showTempStatus(tr("切换音轨"));
+        });
+    }
+    if (audioTracks.isEmpty())
+        audioMenu_->addAction(tr("无音轨"))->setEnabled(false);
+
+    // 字幕
+    subtitleMenu_->clear();
+    QAction *off = subtitleMenu_->addAction(tr("关闭"));
+    off->setCheckable(true);
+    const bool extLoaded = core_.hasExternalSubtitle();
+    const int curSub = core_.currentSubtitleTrack();
+    // 外挂已加载时，内嵌轨选择会 clearEmbedded 逻辑上仍优先外挂；
+    // 关闭仅关闭内嵌；外挂通过「清除外挂」
+    off->setChecked(!extLoaded && curSub < 0);
+    connect(off, &QAction::triggered, this, [this] {
+        core_.setSubtitleTrack(-1);
+        showTempStatus(tr("字幕关闭"));
+    });
+
+    if (extLoaded) {
+        QAction *ext = subtitleMenu_->addAction(
+            tr("外挂：%1").arg(core_.externalSubtitlePath()));
+        ext->setCheckable(true);
+        ext->setChecked(true);
+        connect(ext, &QAction::triggered, this, [this] {
+            core_.clearExternalSubtitle();
+            showTempStatus(tr("已清除外挂字幕"));
+        });
+    }
+
+    const auto subTracks = core_.subtitleTracks();
+    for (const auto &t : subTracks) {
+        QAction *a = subtitleMenu_->addAction(t.displayLabel());
+        a->setCheckable(true);
+        a->setChecked(t.index == curSub);
+        const int idx = t.index;
+        connect(a, &QAction::triggered, this, [this, idx] {
+            core_.setSubtitleTrack(idx);
+            showTempStatus(tr("切换字幕轨"));
+        });
+    }
+
+    subtitleMenu_->addSeparator();
+    QAction *openAct = subtitleMenu_->addAction(tr("打开外部字幕文件..."));
+    connect(openAct, &QAction::triggered, this, [this] {
+        const QString path = QFileDialog::getOpenFileName(
+            this, tr("打开字幕"), QString(),
+            tr("字幕文件 (*.srt *.ass *.ssa);;所有文件 (*.*)"));
+        if (!path.isEmpty()) {
+            if (core_.loadExternalSubtitle(path))
+                showTempStatus(tr("已加载字幕"));
+            else
+                showTempStatus(tr("字幕解析失败"));
+            rebuildTrackMenus();
+        }
+    });
 }
 
 void PlayerWindow::showTempStatus(const QString &text)

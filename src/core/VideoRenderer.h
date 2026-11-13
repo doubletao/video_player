@@ -16,6 +16,8 @@ public:
 
     // 任意线程调用；内部拷贝帧数据并在 GUI 线程上传
     void present(const media::SharedFrame &frame);
+    // 字幕文本（任意线程）；空则清除
+    void setSubtitleText(const QString &text);
 
 protected:
     void initializeGL() override;
@@ -37,9 +39,11 @@ private:
     bool ensureProgram();
     void uploadPending();
     void drawQuad();
+    void drawSubtitleOverlay();
 
     QMutex mutex_;
     PendingFrame pending_;
+    QString subtitleText_;
     bool hasPending_ = false;
     bool frameDirty_ = false;
     bool texAllocated_ = false;

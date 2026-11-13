@@ -32,6 +32,8 @@ add_executable(video_player
     src/core/VideoRenderer.cpp
     src/core/PlayerCore.h
     src/core/PlayerCore.cpp
+    src/core/SubtitleProcessor.h
+    src/core/SubtitleProcessor.cpp
     src/core/SystemVolume.h
     src/core/SystemVolume.cpp
     src/core/AudioTempo.h
