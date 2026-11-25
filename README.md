@@ -36,9 +36,7 @@
 
 ```powershell
 # 配置
-cmake -B build -S . `
-  -DCMAKE_TOOLCHAIN_FILE=C:\vcpkg\scripts\buildsystems\vcpkg.cmake `
-  -DCMAKE_PREFIX_PATH=C:\Qt\5.15.2\msvc2019_64
+cmake -B build -S . -DCMAKE_PREFIX_PATH=C:\Qt\5.15.2\msvc2019_64
 
 # 构建
 cmake --build build --config Release

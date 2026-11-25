@@ -3,9 +3,6 @@ build/
 out/
 CMakeUserPresets.json
 
-# vcpkg
-vcpkg_installed/
-
 # ide
 .vs/
 .vscode/
