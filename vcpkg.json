@@ -1,47 +1,6 @@
 {
   "name": "video-player",
-  "version": "0.1.0",
-  "description": "FFmpeg + Qt local video player",
-  "dependencies": [
-    {
-      "name": "ffmpeg",
-      "default-features": true,
-      "features": [
-        "aom",
-        "amf",
-        "ass",
-        "avcodec",
-        "avdevice",
-        "avfilter",
-        "avformat",
-        "bzip2",
-        "dav1d",
-        "fdk-aac",
-        "gpl",
-        "iconv",
-        "lzma",
-        "network",
-        "nonfree",
-        "nvcodec",
-        "openjpeg",
-        "openh264",
-        "openmpt",
-        "opus",
-        "snappy",
-        "soxr",
-        "speex",
-        "swresample",
-        "swscale",
-        "theora",
-        "twolame",
-        "vorbis",
-        "vpx",
-        "webp",
-        "xml2",
-        "x264",
-        "x265",
-        "zlib"
-      ]
-    }
-  ]
+  "version": "0.2.0",
+  "description": "Qt media library manager with external VLC playback",
+  "dependencies": []
 }

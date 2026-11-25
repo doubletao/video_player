@@ -10,6 +10,8 @@ class HistoryWindow : public QWidget {
 public:
     explicit HistoryWindow(QWidget *parent = nullptr);
 
+    void refresh();
+
 signals:
     void continuePlayRequested(const QString &folderPath);
     void openFileRequested();
@@ -17,10 +19,13 @@ signals:
 
 private:
     void setupUi();
+    void updateSettingsButton();
+    void continueCurrentItem();
 
     QListWidget *list_ = nullptr;
     QPushButton *continueBtn_ = nullptr;
     QPushButton *deleteBtn_ = nullptr;
     QPushButton *openFileBtn_ = nullptr;
     QPushButton *openFolderBtn_ = nullptr;
+    QPushButton *settingsBtn_ = nullptr;
 };
