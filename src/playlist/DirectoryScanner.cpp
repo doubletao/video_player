@@ -30,6 +30,24 @@ bool DirectoryScanner::isVideoFile(const QString &filePath)
         QFileInfo(filePath).suffix(), Qt::CaseInsensitive);
 }
 
+QStringList DirectoryScanner::applyOrder(const QStringList &scanned,
+                                         const QStringList &order)
+{
+    QStringList result;
+    QStringList remaining = scanned;
+    for (const QString &name : order) {
+        for (int i = 0; i < remaining.size(); ++i) {
+            if (QFileInfo(remaining.at(i)).fileName() == name) {
+                result << remaining.takeAt(i);
+                break;
+            }
+        }
+    }
+    // 扫描结果中不在 order 里的（新增文件）按自然排序追加
+    result << remaining;
+    return result;
+}
+
 QStringList DirectoryScanner::scan(const QString &dirPath)
 {
     const QDir dir(dirPath);

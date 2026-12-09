@@ -54,6 +54,7 @@ private:
     bool sawPlaying_ = false;
     bool endedSignaled_ = false;
     QElapsedTimer upTime_;
+    QElapsedTimer pollSentAt_; // 本轮轮询发送时刻，用于丢弃迟到的半截应答
 };
 
 } // namespace vlc

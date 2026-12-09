@@ -17,7 +17,8 @@ public:
     ~PlayerWindow() override;
 
     // path 为文件夹或单文件（单文件时入队其所在文件夹）
-    void setMediaPath(const QString &path);
+    // fileName 非空时从指定文件起播，否则从上次记录起播
+    void setMediaPath(const QString &path, const QString &fileName = QString());
     void open(const QString &path);
 
 signals:

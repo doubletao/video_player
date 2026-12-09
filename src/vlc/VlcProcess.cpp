@@ -8,6 +8,7 @@ namespace vlc {
 
 namespace {
 constexpr int kPollIntervalMs = 500;
+constexpr int kPollTimeoutMs = 2000; // 本轮应答超时：丢弃未凑齐的应答并重发
 constexpr int kRetryIntervalMs = 400;
 constexpr int kMaxRetryCount = 40; // ~16s 连不上 rc 视为失败
 constexpr int kOpenGraceMs = 5000; // 起播宽限：此前 is_playing=0 不判失败
@@ -100,6 +101,7 @@ bool VlcProcess::start(const QString &vlcPath, const QString &file, int startSec
     pendingCmds_.clear();
     values_.clear();
     rxBuffer_.clear();
+    pollSentAt_.invalidate();
     quitRequested_ = false;
     sawPlaying_ = false;
     endedSignaled_ = false;
@@ -176,10 +178,19 @@ void VlcProcess::onDisconnected()
 
 void VlcProcess::sendPoll()
 {
-    if (sock_.state() != QAbstractSocket::ConnectedState || !pendingCmds_.isEmpty())
+    if (sock_.state() != QAbstractSocket::ConnectedState)
         return;
+    if (!pendingCmds_.isEmpty()) {
+        // 应答丢失/半截数据会让 pending 永远非空，超时后丢弃本轮重发，
+        // 避免进度、看完判定、自动下一集静默停摆
+        if (!pollSentAt_.isValid() || pollSentAt_.elapsed() < kPollTimeoutMs)
+            return;
+        pendingCmds_.clear();
+        values_.clear();
+    }
     pendingCmds_ << QStringLiteral("is_playing") << QStringLiteral("get_time")
                  << QStringLiteral("get_length");
+    pollSentAt_.start();
     sock_.write("is_playing\nget_time\nget_length\n");
 }
 

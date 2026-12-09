@@ -6,6 +6,7 @@
 #include <QApplication>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QMessageBox>
 #include <QStackedWidget>
 
 int main(int argc, char *argv[])
@@ -15,7 +16,7 @@ int main(int argc, char *argv[])
     QApplication::setOrganizationName(QStringLiteral("video_player"));
 
     config::AppConfig::instance().load();
-    playlist::PlayHistory::instance().load();
+    const QString historyError = playlist::PlayHistory::instance().load();
 
     QStackedWidget stack;
     stack.setWindowTitle(QStringLiteral("video_player"));
@@ -26,6 +27,9 @@ int main(int argc, char *argv[])
     stack.resize(960, 560);
     stack.show();
 
+    if (!historyError.isEmpty())
+        QMessageBox::warning(&stack, QStringLiteral("历史记录加载失败"), historyError);
+
     auto showPlayer = [&stack, player] {
         stack.setCurrentWidget(player);
         player->setFocus();
@@ -34,6 +38,12 @@ int main(int argc, char *argv[])
     QObject::connect(history, &HistoryWindow::continuePlayRequested, &stack,
                      [showPlayer, player](const QString &folder) {
                          player->setMediaPath(folder);
+                         showPlayer();
+                     });
+    QObject::connect(history, &HistoryWindow::playFileRequested, &stack,
+                     [showPlayer, player](const QString &folder,
+                                           const QString &file) {
+                         player->setMediaPath(folder, file);
                          showPlayer();
                      });
     QObject::connect(history, &HistoryWindow::openFileRequested, &stack,

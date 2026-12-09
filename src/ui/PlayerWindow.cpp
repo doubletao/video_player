@@ -81,7 +81,7 @@ void PlayerWindow::setupUi()
     connect(&vlc_, &vlc::VlcProcess::finished, this, &PlayerWindow::onVlcFinished);
 }
 
-void PlayerWindow::setMediaPath(const QString &path)
+void PlayerWindow::setMediaPath(const QString &path, const QString &fileName)
 {
     const QFileInfo fi(path);
     if (fi.isFile()) {
@@ -91,6 +91,8 @@ void PlayerWindow::setMediaPath(const QString &path)
 
     folder_ = playlist::PlayHistory::normalizeFolder(path);
     files_ = playlist::DirectoryScanner::scan(folder_);
+    const auto entry = playlist::PlayHistory::instance().find(folder_);
+    files_ = playlist::DirectoryScanner::applyOrder(files_, entry.fileOrder);
     if (files_.isEmpty()) {
         index_ = -1;
         titleLabel_->setText(folder_);
@@ -98,15 +100,22 @@ void PlayerWindow::setMediaPath(const QString &path)
         return;
     }
 
-    const auto entry = playlist::PlayHistory::instance().find(folder_);
-    int idx = 0;
-    for (int i = 0; i < files_.size(); ++i) {
-        if (QFileInfo(files_.at(i)).fileName() == entry.lastFileName) {
-            idx = i;
-            break;
+    // 指定文件优先，其次上次记录，最后第一集
+    const QString targets[2] = {fileName, entry.lastFileName};
+    int idx = -1;
+    for (const QString &target : targets) {
+        if (target.isEmpty())
+            continue;
+        for (int i = 0; i < files_.size(); ++i) {
+            if (QFileInfo(files_.at(i)).fileName() == target) {
+                idx = i;
+                break;
+            }
         }
+        if (idx >= 0)
+            break;
     }
-    startEpisode(idx);
+    startEpisode(idx >= 0 ? idx : 0);
 }
 
 void PlayerWindow::open(const QString &path)
@@ -119,6 +128,8 @@ void PlayerWindow::openFileInternal(const QString &file)
     const QString clean = QDir::cleanPath(QFileInfo(file).absoluteFilePath());
     folder_ = playlist::PlayHistory::normalizeFolder(QFileInfo(file).path());
     files_ = playlist::DirectoryScanner::scan(folder_);
+    const auto entry = playlist::PlayHistory::instance().find(folder_);
+    files_ = playlist::DirectoryScanner::applyOrder(files_, entry.fileOrder);
 
     int idx = files_.indexOf(clean);
     if (idx < 0) {
