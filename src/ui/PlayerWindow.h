@@ -17,8 +17,8 @@ public:
     ~PlayerWindow() override;
 
     // path 为文件夹或单文件（单文件时入队其所在文件夹）
-    // fileName 非空时从指定文件起播，否则从上次记录起播
-    void setMediaPath(const QString &path, const QString &fileName = QString());
+    // relPath 非空时从指定文件起播（相对 path 的路径），否则从上次记录起播
+    void setMediaPath(const QString &path, const QString &relPath = QString());
     void open(const QString &path);
 
 signals:
@@ -31,6 +31,9 @@ private:
     enum class ExitAction { None, SwitchTo, Back };
 
     void openFileInternal(const QString &file);
+    void loadQueue(const QString &folder);
+    int findIndex(const QString &target) const;
+    QString relPathOf(int index) const;
     void startEpisode(int index);
     void onProgress(qint64 positionMs, qint64 durationMs);
     void onVlcStarted();

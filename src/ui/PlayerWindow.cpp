@@ -81,7 +81,7 @@ void PlayerWindow::setupUi()
     connect(&vlc_, &vlc::VlcProcess::finished, this, &PlayerWindow::onVlcFinished);
 }
 
-void PlayerWindow::setMediaPath(const QString &path, const QString &fileName)
+void PlayerWindow::setMediaPath(const QString &path, const QString &relPath)
 {
     const QFileInfo fi(path);
     if (fi.isFile()) {
@@ -89,10 +89,8 @@ void PlayerWindow::setMediaPath(const QString &path, const QString &fileName)
         return;
     }
 
-    folder_ = playlist::PlayHistory::normalizeFolder(path);
-    files_ = playlist::DirectoryScanner::scan(folder_);
+    loadQueue(path);
     const auto entry = playlist::PlayHistory::instance().find(folder_);
-    files_ = playlist::DirectoryScanner::applyOrder(files_, entry.fileOrder);
     if (files_.isEmpty()) {
         index_ = -1;
         titleLabel_->setText(folder_);
@@ -101,20 +99,9 @@ void PlayerWindow::setMediaPath(const QString &path, const QString &fileName)
     }
 
     // 指定文件优先，其次上次记录，最后第一集
-    const QString targets[2] = {fileName, entry.lastFileName};
-    int idx = -1;
-    for (const QString &target : targets) {
-        if (target.isEmpty())
-            continue;
-        for (int i = 0; i < files_.size(); ++i) {
-            if (QFileInfo(files_.at(i)).fileName() == target) {
-                idx = i;
-                break;
-            }
-        }
-        if (idx >= 0)
-            break;
-    }
+    int idx = findIndex(relPath);
+    if (idx < 0)
+        idx = findIndex(entry.lastFileName);
     startEpisode(idx >= 0 ? idx : 0);
 }
 
@@ -126,10 +113,7 @@ void PlayerWindow::open(const QString &path)
 void PlayerWindow::openFileInternal(const QString &file)
 {
     const QString clean = QDir::cleanPath(QFileInfo(file).absoluteFilePath());
-    folder_ = playlist::PlayHistory::normalizeFolder(QFileInfo(file).path());
-    files_ = playlist::DirectoryScanner::scan(folder_);
-    const auto entry = playlist::PlayHistory::instance().find(folder_);
-    files_ = playlist::DirectoryScanner::applyOrder(files_, entry.fileOrder);
+    loadQueue(QFileInfo(file).path());
 
     int idx = files_.indexOf(clean);
     if (idx < 0) {
@@ -137,6 +121,37 @@ void PlayerWindow::openFileInternal(const QString &file)
         idx = 0;
     }
     startEpisode(idx);
+}
+
+void PlayerWindow::loadQueue(const QString &folder)
+{
+    folder_ = playlist::PlayHistory::normalizeFolder(folder);
+    const auto entry = playlist::PlayHistory::instance().find(folder_);
+    auto mediaTree = playlist::DirectoryScanner::scanTree(folder_);
+    playlist::DirectoryScanner::applyOrder(mediaTree, entry.childOrder);
+    files_ = playlist::DirectoryScanner::collectFiles(mediaTree);
+}
+
+int PlayerWindow::findIndex(const QString &target) const
+{
+    if (target.isEmpty())
+        return -1;
+    const QDir dir(folder_);
+    // 精确匹配相对路径；旧记录为纯文件名，回退到 basename 匹配
+    const bool plainName = !target.contains(QLatin1Char('/'));
+    for (int i = 0; i < files_.size(); ++i) {
+        const QString rel = dir.relativeFilePath(files_.at(i));
+        if (rel == target || (plainName && QFileInfo(rel).fileName() == target))
+            return i;
+    }
+    return -1;
+}
+
+QString PlayerWindow::relPathOf(int index) const
+{
+    if (index < 0 || index >= files_.size())
+        return {};
+    return QDir(folder_).relativeFilePath(files_.at(index));
 }
 
 void PlayerWindow::startEpisode(int index)
@@ -150,10 +165,13 @@ void PlayerWindow::startEpisode(int index)
     startFailed_ = false;
 
     const QString file = files_.at(index);
-    const QString name = QFileInfo(file).fileName();
+    const QString name = relPathOf(index);
     auto &hist = playlist::PlayHistory::instance();
     const auto prev = hist.find(folder_);
-    const bool sameFile = prev.lastFileName == name;
+    const bool sameFile = !prev.lastFileName.isEmpty() &&
+                          (prev.lastFileName == name ||
+                           (!prev.lastFileName.contains(QLatin1Char('/')) &&
+                            QFileInfo(name).fileName() == prev.lastFileName));
 
     const qint64 resumeMs = sameFile ? prev.positionMs : 0;
     qint64 durMs = sameFile ? prev.durationMs : 0;
@@ -185,8 +203,11 @@ void PlayerWindow::startEpisode(int index)
         e.watched = false;
     hist.upsert(e);
 
+    // 相对路径中的分隔符换成 " / "，避免与标题里的括号混淆
+    const QString displayName =
+        QString(name).replace(QLatin1Char('/'), QStringLiteral(" / "));
     titleLabel_->setText(tr("%1  (%2/%3)")
-                              .arg(name)
+                              .arg(displayName)
                               .arg(index + 1)
                               .arg(files_.size()));
     progress_->setRange(0, durSec > 0 ? int(durSec) : 0);
@@ -273,7 +294,7 @@ void PlayerWindow::persist(bool force)
     auto &hist = playlist::PlayHistory::instance();
     auto e = hist.find(folder_);
     e.folderPath = folder_;
-    e.lastFileName = QFileInfo(files_.at(index_)).fileName();
+    e.lastFileName = relPathOf(index_);
     e.positionMs = lastPosMs_;
     e.durationMs = lastDurMs_;
     e.lastPlayedAt = QDateTime::currentDateTime().toString(Qt::ISODate);

@@ -82,9 +82,25 @@ QString PlayHistory::load()
             static_cast<qint64>(o.value(QStringLiteral("durationMs")).toDouble());
         e.lastPlayedAt = o.value(QStringLiteral("lastPlayedAt")).toString();
         e.watched = o.value(QStringLiteral("watched")).toBool();
-        const QJsonArray order = o.value(QStringLiteral("fileOrder")).toArray();
-        for (const auto &v2 : order)
-            e.fileOrder << v2.toString();
+        // 新格式：childOrder 为 {相对目录: [子项名...]}
+        const QJsonObject childOrder =
+            o.value(QStringLiteral("childOrder")).toObject();
+        for (auto it = childOrder.constBegin(); it != childOrder.constEnd(); ++it) {
+            QStringList names;
+            const QJsonArray arr2 = it.value().toArray();
+            for (const auto &v2 : arr2)
+                names << v2.toString();
+            if (!names.isEmpty())
+                e.childOrder.insert(it.key(), names);
+        }
+        // 兼容旧格式：fileOrder 为根目录一层的手动顺序
+        const QJsonArray legacyOrder = o.value(QStringLiteral("fileOrder")).toArray();
+        if (!legacyOrder.isEmpty() && !e.childOrder.contains(QString())) {
+            QStringList names;
+            for (const auto &v2 : legacyOrder)
+                names << v2.toString();
+            e.childOrder.insert(QString(), names);
+        }
         if (!e.folderPath.isEmpty())
             entries_.append(e);
     }
@@ -105,11 +121,17 @@ bool PlayHistory::save() const
         o[QStringLiteral("durationMs")] = static_cast<double>(e.durationMs);
         o[QStringLiteral("lastPlayedAt")] = e.lastPlayedAt;
         o[QStringLiteral("watched")] = e.watched;
-        if (!e.fileOrder.isEmpty()) {
-            QJsonArray order;
-            for (const auto &name : e.fileOrder)
-                order.append(name);
-            o[QStringLiteral("fileOrder")] = order;
+        if (!e.childOrder.isEmpty()) {
+            QJsonObject order;
+            for (auto it = e.childOrder.constBegin(); it != e.childOrder.constEnd();
+                 ++it) {
+                QJsonArray names;
+                for (const auto &name : it.value())
+                    names.append(name);
+                if (!names.isEmpty())
+                    order.insert(it.key(), names);
+            }
+            o[QStringLiteral("childOrder")] = order;
         }
         arr.append(o);
     }
@@ -162,13 +184,14 @@ void PlayHistory::upsert(const HistoryEntry &entry)
     save();
 }
 
-bool PlayHistory::setFileOrder(const QString &folderPath, const QStringList &order)
+bool PlayHistory::setChildOrder(const QString &folderPath, const QString &relDir,
+                                const QStringList &order)
 {
     const QString key = normalizeFolder(folderPath);
     for (auto &e : entries_) {
         if (e.folderPath != key)
             continue;
-        e.fileOrder = order;
+        e.childOrder.insert(relDir, order);
         return save();
     }
     return false;
